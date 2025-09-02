@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>增强版YOLO标注工具</title>
+    <style>
+        body { font-family: Arial, sans-serif; }
+        #container { display: flex; }
+        #toolbar { width: 200px; padding: 10px; }
+        #canvas-container { position: relative; }
+        #canvas { border: 1px solid #333; cursor: crosshair; }
+        #grid-canvas { position: absolute; top: 0; left: 0; pointer-events: none; }
+        .control-group { margin-bottom: 15px; }
+        button { padding: 5px 10px; margin: 2px; }
+        input, select { padding: 5px; width: 100%; box-sizing: border-box; }
+        .zoom-controls { margin-top: 10px; }
+        .box-info { margin-top: 10px; border-top: 1px solid #ddd; padding-top: 10px; }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <div id="toolbar">
+            <h2>YOLO标注工具</h2>
+            <div class="control-group">
+                <input type="file" id="imageInput" accept="image/*">
+            </div>
+            
+            <div class="control-group">
+                <h3>类别管理</h3>
+                <input type="text" id="className" placeholder="输入新类别">
+                <button onclick="addClass()">添加类别</button>
+                <select id="classSelect"></select>
+            </div>
+            
+            <div class="control-group zoom-controls">
+                <h3>缩放控制</h3>
+                <button onclick="zoomIn()">放大 (+)</button>
+                <button onclick="zoomOut()">缩小 (-)</button>
+                <button onclick="resetZoom()">重置缩放</button>
+                <div>当前缩放: <span id="zoom-level">100%</span></div>
+            </div>
+            
+            <div class="control-group">
+                <h3>网格设置</h3>
+                <label>
+                    <input type="checkbox" id="showGrid" checked> 显示网格
+                </label>
+                <div>
+                    网格大小: <input type="number" id="gridSize" value="50" min="10" max="200">
+                </div>
+            </div>
+            
+            <div class="control-group">
+                <button onclick="exportLabels()">导出YOLO标签</button>
+                <button onclick="clearAll()">清除所有标注</button>
+            </div>
+            
+            <div class="box-info">
+                <h3>标注信息</h3>
+                <div id="box-count">已标注: 0个</div>
+                <div id="current-box">当前框: -</div>
+            </div>
+        </div>
+        
+        <div id="canvas-container">
+            <canvas id="grid-canvas"></canvas>
+            <canvas id="canvas"></canvas>
+        </div>
+    </div>
+
+    <script>
+        // 全局变量
+        let canvas = document.getElementById('canvas');
+        let gridCanvas = document.getElementById('grid-canvas');
+        let ctx = canvas.getContext('2d');
+        let gridCtx = gridCanvas.getContext('2d');
+        let currentImage = null;
+        let boxes = [];
+        let isDrawing = false;
+        let startX, startY, currentX, currentY;
+        let classes = [];
+        let zoom = 1.0;
+        let offsetX = 0, offsetY = 0;
+        let dragStart = null;
+        let isDragging = false;
+        let showGrid = true;
+        let gridSize = 50;
+
+        // 初始化
+        document.getElementById('showGrid').addEventListener('change', function(e) {
+            showGrid = e.target.checked;
+            drawGrid();
+        });
+        
+        document.getElementById('gridSize').addEventListener('change', function(e) {
+            gridSize = parseInt(e.target.value);
+            drawGrid();
+        });
+
+        // 加载图像
+        document.getElementById('imageInput').addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    const img = new Image();
+                    img.onload = function() {
+                        currentImage = img;
+                        resetZoom();
+                        updateBoxCount();
+                    };
+                    img.src = e.target.result;
+                };
+                reader.readAsDataURL(file);
+            }
+        });
+
+        // 添加类别
+        function addClass() {
+            const className = document.getElementById('className').value.trim();
+            if (className && !classes.includes(className)) {
+                classes.push(className);
+                updateClassSelect();
+                document.getElementById('className').value = '';
+            }
+        }
+
+        function updateClassSelect() {
+            const select = document.getElementById('classSelect');
+            select.innerHTML = '';
+            classes.forEach((cls, index) => {
+                const option = document.createElement('option');
+                option.value = index;
+                option.textContent = cls;
+                select.appendChild(option);
+            });
+        }
+
+        // 缩放功能
+        function zoomIn() {
+            zoom *= 1.2;
+            updateZoom();
+        }
+
+        function zoomOut() {
+            zoom /= 1.2;
+            if (zoom < 0.1) zoom = 0.1;
+            updateZoom();
+        }
+
+        function resetZoom() {
+            if (!currentImage) return;
+            
+            // 计算适合窗口的初始缩放
+            const container = document.getElementById('canvas-container');
+            const maxWidth = container.clientWidth - 20;
+            const maxHeight = window.innerHeight - 100;
+            
+            zoom = Math.min(
+                maxWidth / currentImage.width,
+                maxHeight / currentImage.height,
+                1.0
+            );
+            
+            offsetX = 0;
+            offsetY = 0;
+            updateZoom();
+        }
+
+        function updateZoom() {
+            if (!currentImage) return;
+            
+            document.getElementById('zoom-level').textContent = `${Math.round(zoom * 100)}%`;
+            
+            // 设置画布大小
+            canvas.width = currentImage.width * zoom;
+            canvas.height = currentImage.height * zoom;
+            gridCanvas.width = canvas.width;
+            gridCanvas.height = canvas.height;
+            
+            // 重新绘制
+            redrawAll();
+        }
+
+        // 绘制网格
+        function drawGrid() {
+            if (!currentImage || !showGrid) {
+                gridCtx.clearRect(0, 0, gridCanvas.width, gridCanvas.height);
+                return;
+            }
+            
+            gridCtx.clearRect(0, 0, gridCanvas.width, gridCanvas.height);
+            gridCtx.strokeStyle = 'rgba(200, 200, 200, 0.5)';
+            gridCtx.lineWidth = 1;
+            
+            // 绘制垂直线
+            for (let x = 0; x <= gridCanvas.width; x += gridSize * zoom) {
+                gridCtx.beginPath();
+                gridCtx.setLineDash([5, 5]);
+                gridCtx.moveTo(x, 0);
+                gridCtx.lineTo(x, gridCanvas.height);
+                gridCtx.stroke();
+            }
+            
+            // 绘制水平线
+            for (let y = 0; y <= gridCanvas.height; y += gridSize * zoom) {
+                gridCtx.beginPath();
+                gridCtx.setLineDash([5, 5]);
+                gridCtx.moveTo(0, y);
+                gridCtx.lineTo(gridCanvas.width, y);
+                gridCtx.stroke();
+            }
+            
+            gridCtx.setLineDash([]);
+        }
+
+        // 鼠标事件处理
+        canvas.addEventListener('mousedown', function(e) {
+            const rect = canvas.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left;
+            const mouseY = e.clientY - rect.top;
+            
+            // 检查是否在现有框上
+            const clickedBox = findBoxAt(mouseX, mouseY);
+            
+            if (e.ctrlKey || e.metaKey) {
+                // 按住Ctrl键拖动画布
+                isDragging = true;
+                dragStart = { x: mouseX, y: mouseY };
+                canvas.style.cursor = 'grabbing';
+            } else if (clickedBox) {
+                // 点击了现有框 - 可以添加编辑功能
+                alert(`已选中 ${classes[clickedBox.classId]} 框`);
+            } else {
+                // 开始绘制新框
+                isDrawing = true;
+                startX = mouseX;
+                startY = mouseY;
+                currentX = mouseX;
+                currentY = mouseY;
+                updateCurrentBoxInfo();
+            }
+        });
+
+        canvas.addEventListener('mousemove', function(e) {
+            const rect = canvas.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left;
+            const mouseY = e.clientY - rect.top;
+            
+            if (isDragging && dragStart) {
+                offsetX += mouseX - dragStart.x;
+                offsetY += mouseY - dragStart.y;
+                dragStart = { x: mouseX, y: mouseY };
+                redrawAll();
+            } else if (isDrawing) {
+                currentX = mouseX;
+                currentY = mouseY;
+                redrawAll();
+                updateCurrentBoxInfo();
+            }
+        });
+
+        canvas.addEventListener('mouseup', function(e) {
+            if (isDragging) {
+                isDragging = false;
+                canvas.style.cursor = 'crosshair';
+            } else if (isDrawing) {
+                isDrawing = false;
+                
+                const width = currentX - startX;
+                const height = currentY - startY;
+                
+                if (Math.abs(width) > 5 && Math.abs(height) > 5) {
+                    const classId = document.getElementById('classSelect').value;
+                    if (classId) {
+                        const box = {
+                            x: Math.min(startX, currentX),
+                            y: Math.min(startY, currentY),
+                            width: Math.abs(width),
+                            height: Math.abs(height),
+                            classId: parseInt(classId)
+                        };
+                        boxes.push(box);
+                        updateBoxCount();
+                    }
+                }
+                
+                currentX = currentY = null;
+                updateCurrentBoxInfo();
+                redrawAll();
+            }
+        });
+
+        canvas.addEventListener('mouseleave', function() {
+            if (isDrawing) {
+                isDrawing = false;
+                currentX = currentY = null;
+                updateCurrentBoxInfo();
+                redrawAll();
+            }
+        });
+
+        // 查找鼠标位置下的框
+        function findBoxAt(x, y) {
+            for (let i = boxes.length - 1; i >= 0; i--) {
+                const box = boxes[i];
+                if (x >= box.x && x <= box.x + box.width &&
+                    y >= box.y && y <= box.y + box.height) {
+                    return box;
+                }
+            }
+            return null;
+        }
+
+        // 重新绘制所有内容
+        function redrawAll() {
+            if (!currentImage) return;
+            
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // 绘制图像
+            ctx.save();
+            ctx.translate(offsetX, offsetY);
+            ctx.drawImage(currentImage, 0, 0, currentImage.width * zoom, currentImage.height * zoom);
+            ctx.restore();
+            
+            // 绘制所有已有框
+            boxes.forEach(box => drawBox(box));
+            
+            // 绘制当前正在绘制的框
+            if (isDrawing && currentX !== null && currentY !== null) {
+                ctx.strokeStyle = 'red';
+                ctx.lineWidth = 2;
+                ctx.setLineDash([5, 3]);
+                ctx.strokeRect(
+                    Math.min(startX, currentX),
+                    Math.min(startY, currentY),
+                    Math.abs(currentX - startX),
+                    Math.abs(currentY - startY)
+                );
+                ctx.setLineDash([]);
+            }
+            
+            // 绘制网格
+            drawGrid();
+        }
+
+        // 绘制单个框
+        function drawBox(box) {
+            ctx.strokeStyle = 'red';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(box.x, box.y, box.width, box.height);
+            
+            ctx.fillStyle = 'rgba(255, 0, 0, 0.2)';
+            ctx.fillRect(box.x, box.y, box.width, box.height);
+            
+            ctx.fillStyle = 'red';
+            ctx.font = '12px Arial';
+            ctx.fillText(classes[box.classId], box.x + 5, box.y + 15);
+        }
+
+        // 更新框信息显示
+        function updateBoxCount() {
+            document.getElementById('box-count').textContent = `已标注: ${boxes.length}个`;
+        }
+
+        function updateCurrentBoxInfo() {
+            if (isDrawing && currentX !== null && currentY !== null) {
+                const width = Math.abs(currentX - startX);
+                const height = Math.abs(currentY - startY);
+                document.getElementById('current-box').textContent = 
+                    `当前框: ${width.toFixed(0)}×${height.toFixed(0)}`;
+            } else {
+                document.getElementById('current-box').textContent = '当前框: -';
+            }
+        }
+
+        // 导出YOLO格式
+        function exportLabels() {
+			if (!currentImage || boxes.length === 0) {
+				alert('没有可导出的标注！');
+				return;
+			}
+			
+			const yoloLabels = boxes.map(box => {
+				// 转换为原始图像坐标（去除缩放和偏移影响）
+				const origX = (box.x - offsetX) / zoom;
+				const origY = (box.y - offsetY) / zoom;
+				const origWidth = box.width / zoom;
+				const origHeight = box.height / zoom;
+				
+				// 计算YOLO格式的归一化坐标
+				const x_center = (origX + origWidth / 2) / currentImage.width;
+				const y_center = (origY + origHeight / 2) / currentImage.height;
+				const width = origWidth / currentImage.width;
+				const height = origHeight / currentImage.height;
+				
+				return `${box.classId} ${x_center.toFixed(6)} ${y_center.toFixed(6)} ${width.toFixed(6)} ${height.toFixed(6)}`;
+			}).join('\n');
+            
+            // 创建下载链接
+            const blob = new Blob([yoloLabels], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'labels.txt';
+            a.click();
+            URL.revokeObjectURL(url);
+            
+            // 同时导出类别文件
+            if (classes.length > 0) {
+                const classesBlob = new Blob([classes.join('\n')], { type: 'text/plain' });
+                const classesUrl = URL.createObjectURL(classesBlob);
+                const classesA = document.createElement('a');
+                classesA.href = classesUrl;
+                classesA.download = 'classes.txt';
+                classesA.click();
+                URL.revokeObjectURL(classesUrl);
+            }
+        }
+
+        // 清除所有标注
+        function clearAll() {
+            if (confirm('确定要清除所有标注吗？')) {
+                boxes = [];
+                redrawAll();
+                updateBoxCount();
+            }
+        }
+
+        // 初始化
+        resetZoom();
+    </script>
+</body>
+</html>
